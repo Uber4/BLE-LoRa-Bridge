@@ -1,5 +1,7 @@
+# M5Stack Atom Lite + RAK3172 EU868. Compatible with the SenderS3 firmware.
+# Keep Wi-Fi, API and fallback hotspot credentials in your local secrets.yaml.
 esphome:
-  name: BLE-Lora-Bridge
+  name: ble-lora-bridge
   friendly_name: BLE-Lora-Bridge
 
 esp32:
@@ -7,68 +9,206 @@ esp32:
   framework:
     type: esp-idf
 
-# Enabled for API logging
-logger:
-  level: INFO
-
-# Enable Home Assistant API
-api:
-  encryption:
-    key: "key"
-
-ota:
-  - platform: esphome
-    password: "password"
-
 wifi:
   ssid: !secret wifi_ssid
   password: !secret wifi_password
-
-  # Enable fallback hotspot (captive portal) in case wifi connection fails
   ap:
     ssid: "BLE-Lora-Bridge Fallback Hotspot"
-    password: "password"
+    password: !secret ble_lora_bridge_ap_password
 
 captive_portal:
 
-external_components:
-  - source:
-      type: local
-      path: components
+logger:
+  level: INFO
+api:
+  encryption:
+    key: !secret ble_lora_bridge_api_key
+ota:
+  - platform: esphome
+    encryption:
+
+globals:
+  # AT command status: 0 pending, 1 OK, -1 error, -2 unsupported mode, 2 idle.
+  - id: at_response
+    type: int
+    initial_value: '2'
+  - id: last_valid_rx_ms
+    type: uint32_t
+    initial_value: '0'
+  - id: has_valid_frame
+    type: bool
+    initial_value: 'false'
+  - id: watchdog_start_ms
+    type: uint32_t
+    initial_value: '0'
+
+interval:
+  - interval: 200ms
+    then:
+      - lambda: |-
+          // Send one command at a time without blocking UART or API processing.
+          static const char *const cmds[] = {
+            "AT\r\n", "AT+PRECV=0\r\n", "AT+NWM=0\r\n",
+            "AT+P2P=868000000:10:1:1:8:5\r\n", "AT+PRECV=65534\r\n"
+          };
+          static unsigned step = 0;
+          static uint32_t step_start_ms = 0, wait_ms = 2000;
+          const uint32_t now_ms = millis();
+          const uint32_t elapsed_ms = now_ms - step_start_ms;
+          const unsigned total = sizeof(cmds)/sizeof(cmds[0]);
+          if (step == total) {
+            if (uint32_t(now_ms - id(watchdog_start_ms)) < 90000U) return;
+            ESP_LOGW("rak", "No valid frame for 90 s. Reconfiguring radio");
+            step = 0;
+            wait_ms = 0;
+          }
+          if (id(at_response) == 2) {
+            if (elapsed_ms < wait_ms) return;
+            step_start_ms = now_ms;
+            id(at_response) = 0;
+            id(uart_rak).write_str(cmds[step]);
+            return;
+          }
+          if (id(at_response) == 0 && elapsed_ms < 3000U) return;
+          step_start_ms = now_ms;
+          // PRECV=0 succeeded. The radio is already in P2P mode, so skip NWM.
+          if (step == 1 && id(at_response) == 1) {
+            step = 3;
+            wait_ms = 400;
+          } else if (step == 1 && id(at_response) == -2) {
+            ESP_LOGI("rak", "Current mode does not support PRECV. Switching to P2P");
+            step = 2;
+            wait_ms = 200;
+          } else if (id(at_response) == 1) {
+            // Changing the network mode may restart the RAK3172.
+            wait_ms = step == 2 ? 3000 : 200;
+            if (++step == total) {
+              id(watchdog_start_ms) = now_ms;
+              ESP_LOGI("rak", "Continuous reception confirmed");
+            }
+          } else {
+            ESP_LOGW("rak", "AT step %u: %s. Retrying in 10 s", step+1,
+                     id(at_response)==0 ? "no response" : "error");
+            step = 0;
+            wait_ms = 10000;
+          }
+          id(at_response) = 2;
 
 uart:
   id: uart_rak
-  tx_pin: GPIO22
-  rx_pin: GPIO19
-  baud_rate: 115200
   data_bits: 8
   parity: NONE
   stop_bits: 1
-
-lora_rak3172_receiver:
-  uart_id: uart_rak
-  frequency: 868000000
-  sf: 10
-  bw: 1
-  cr: 1
-  preamble: 8
-  tx_power: 5
-  out_temp: out_temp
-  out_hum: out_hum
-  out_batt: out_batt
-  int_temp: int_temp
-  int_hum: int_hum
-  int_batt: int_batt
-  fan_state: fan_state
-  rssi: lora_rssi
-  snr: lora_snr
-  last_crc_status: last_crc_status
-# Used for debug
-#  last_raw_payload: last_raw_payload
-
-
+  tx_pin: GPIO22
+  rx_pin: GPIO19
+  baud_rate: 115200
+  rx_buffer_size: 512
+  debug:
+    direction: RX
+    dummy_receiver: true
+    after:
+      delimiter: "\n"
+      timeout: 250ms
+      bytes: 160
+    sequence:
+      - lambda: |-
+          std::string line(bytes.begin(), bytes.end());
+          while (!line.empty() && (line.back()=='\r' || line.back()=='\n')) line.pop_back();
+          if (line.empty()) return;
+          if (id(at_response)==0) {
+            if (line=="OK") { id(at_response)=1; return; }
+            if (line=="AT_MODE_NO_SUPPORT") { id(at_response)=-2; return; }
+            if (line.find("ERROR")!=std::string::npos && line.rfind("+EVT:",0)!=0) {
+              ESP_LOGW("rak", "AT response: %s", line.c_str());
+              id(at_response)=(line=="AT_MODE_ERROR") ? -2 : -1;
+              return;
+            }
+          }
+          int rssi, snr, pos = 0;
+          if (sscanf(line.c_str(), "+EVT:RXP2P:%4d:%4d:%n", &rssi, &snr, &pos)!=2 || !pos) {
+            ESP_LOGD("rak", "%s", line.c_str());
+            return;
+          }
+          std::string p = line.substr(pos);
+          if (p.size()>=2 && p.front()=='"' && p.back()=='"') p=p.substr(1,p.size()-2);
+          auto hexval=[](char c)->int {
+            if(c>='0' && c<='9') return c-'0';
+            if(c>='A' && c<='F') return c-'A'+10;
+            if(c>='a' && c<='f') return c-'a'+10;
+            return -1;
+          };
+          if (p.size()==46) {
+            for(int i=0;i<23;i++) {
+              int a=hexval(p[2*i]), b=hexval(p[2*i+1]);
+              if(a<0 || b<0) { id(last_crc_status).publish_state("hex_error"); return; }
+              p[i]=char(16*a+b);
+            }
+            p.resize(23);
+          }
+          // id(last_raw_payload).publish_state(p);  // Optional. Uncomment this line and the text sensor below.
+          if(p.size()!=23) { id(last_crc_status).publish_state("length_error"); return; }
+          // Compute CRC-16/CCITT-FALSE over the first 19 ASCII characters.
+          uint16_t crc=0xFFFF;
+          for(int i=0;i<19;i++) {
+            crc ^= uint16_t(uint8_t(p[i]))<<8;
+            for(int j=0;j<8;j++) crc=(crc<<1)^((crc&0x8000)?0x1021:0);
+          }
+          for(int i=0;i<4;i++) {
+            if(hexval(p[19+i])!=((crc>>(12-4*i))&15)) {
+              id(last_crc_status).publish_state("crc_mismatch"); return;
+            }
+          }
+          char s=p[18];
+          bool valid=(p[0]=='1' && p[9]=='2') || (p[0]=='2' && p[9]=='1');
+          for(int i=0;i<18;i++) {
+            if((i==1 || i==10) && p[i]=='-') continue;
+            if(p[i]<'0' || p[i]>'9') valid=false;
+          }
+          if(!valid || std::string("RSIOD").find(s)==std::string::npos) {
+            id(last_crc_status).publish_state("format_error"); return;
+          }
+          id(last_valid_rx_ms) = millis();
+          id(watchdog_start_ms) = id(last_valid_rx_ms);
+          id(has_valid_frame) = true;
+          id(frame_age).publish_state(0);
+          id(last_crc_status).publish_state("ok");
+          id(lora_rssi).publish_state(rssi);
+          id(lora_snr).publish_state(snr);
+          id(fan_state).publish_state(std::string(1,s));
+          id(ble_system_status).publish_state(s=='R'?"Fan running":s=='S'?"Fan stopped":
+              s=='I'?"Inside error":s=='O'?"Outside error":"No data");
+          // Mark missing readings as unknown so placeholder zeros do not appear as measurements.
+          for(int i : {0,9}) {
+            bool out=p[i]=='1';
+            bool ok=s!='D' && s!=(out?'O':'I');
+            float t=ok?atoi(p.substr(i+1,3).c_str())/10.f:NAN;
+            float h=ok?atoi(p.substr(i+4,3).c_str())/10.f:NAN;
+            float b=ok?atoi(p.substr(i+7,2).c_str()):NAN;
+            if(out) {
+              id(out_temp).publish_state(t);
+              id(out_hum).publish_state(h);
+              id(out_batt).publish_state(b);
+            } else {
+              id(int_temp).publish_state(t);
+              id(int_hum).publish_state(h);
+              id(int_batt).publish_state(b);
+            }
+          }
 sensor:
   - platform: template
+    name: "LoRa Last Valid Frame Age"
+    id: frame_age
+    entity_category: diagnostic
+    device_class: duration
+    unit_of_measurement: "s"
+    accuracy_decimals: 0
+    update_interval: 5s
+    lambda: |-
+      if (!id(has_valid_frame)) return NAN;
+      return uint32_t(millis() - id(last_valid_rx_ms)) / 1000U;
+
+  - platform: template
+    update_interval: never
     id: out_temp
     name: "OUT Temperature"
     unit_of_measurement: "°C"
@@ -77,6 +217,7 @@ sensor:
     state_class: measurement
 
   - platform: template
+    update_interval: never
     id: out_hum
     name: "OUT Humidity"
     unit_of_measurement: "%"
@@ -85,6 +226,7 @@ sensor:
     state_class: measurement
 
   - platform: template
+    update_interval: never
     id: out_batt
     name: "OUT Battery"
     unit_of_measurement: "%"
@@ -93,6 +235,7 @@ sensor:
     state_class: measurement
 
   - platform: template
+    update_interval: never
     id: int_temp
     name: "INT Temperature"
     unit_of_measurement: "°C"
@@ -101,6 +244,7 @@ sensor:
     state_class: measurement
 
   - platform: template
+    update_interval: never
     id: int_hum
     name: "INT Humidity"
     unit_of_measurement: "%"
@@ -109,6 +253,7 @@ sensor:
     state_class: measurement
 
   - platform: template
+    update_interval: never
     id: int_batt
     name: "INT Battery"
     unit_of_measurement: "%"
@@ -117,6 +262,7 @@ sensor:
     state_class: measurement
 
   - platform: template
+    update_interval: never
     id: lora_rssi
     name: "LoRa RSSI"
     unit_of_measurement: "dBm"
@@ -125,13 +271,14 @@ sensor:
     state_class: measurement
 
   - platform: template
+    update_interval: never
     id: lora_snr
     name: "LoRa SNR"
     unit_of_measurement: "dB"
     accuracy_decimals: 0
     device_class: signal_strength
     state_class: measurement
-    
+
 binary_sensor:
   - platform: status
     name: "Lora Rx status"
@@ -140,26 +287,16 @@ text_sensor:
   - platform: template
     id: last_crc_status
     name: "Last CRC status"
-
+    update_interval: never
   - platform: template
     id: fan_state
     name: "BLE system short status"
-
+    update_interval: never
   - platform: template
+    id: ble_system_status
     name: "BLE system status"
-    update_interval: 1s
-    lambda: |-
-      std::string s = id(fan_state).state;
-
-      if (s == "R") return {"Fan running"};
-      if (s == "S") return {"Fan stopped"};
-      if (s == "I") return {"Inside error"};
-      if (s == "O") return {"Outside error"};
-      if (s == "D") return {"No data"};
-
-      return {"Unknown"};
-
-# Used for debug
-#  - platform: template
-#    id: last_raw_payload
-#    name: "Last Raw LoRa Payload"
+    update_interval: never
+  # - platform: template
+  #   id: last_raw_payload
+  #   name: "Last Raw LoRa Payload"
+  #   update_interval: never
