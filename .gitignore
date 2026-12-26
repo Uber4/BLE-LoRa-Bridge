@@ -1,10 +1,21 @@
+# PlatformIO
 **/.pio/
 **/.pioenvs/
-**/.vscode/
-**/secrets.h
-!/Receiver/src/secrets.example.h
 
+# VS Code
+**/.vscode/
+
+# ESPHome
+**/.esphome/
+**/secrets.yaml
+
+# Credentials
+**/secrets.h
+
+# Build artifacts
 *.bin
 *.elf
+
+# Temporary files
 *.log
 *.tmp
