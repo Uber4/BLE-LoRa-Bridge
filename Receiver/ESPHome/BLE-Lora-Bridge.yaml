@@ -29,16 +29,16 @@ ota:
 
 globals:
   # AT command status: 0 pending, 1 OK, -1 error, -2 unsupported mode, 2 idle.
-  - id: respuesta_at
+  - id: at_response
     type: int
     initial_value: '2'
-  - id: ultima_rx
+  - id: last_valid_rx_ms
     type: uint32_t
     initial_value: '0'
-  - id: hay_trama
+  - id: has_valid_frame
     type: bool
     initial_value: 'false'
-  - id: vigilancia
+  - id: watchdog_start_ms
     type: uint32_t
     initial_value: '0'
 
@@ -51,48 +51,48 @@ interval:
             "AT\r\n", "AT+PRECV=0\r\n", "AT+NWM=0\r\n",
             "AT+P2P=868000000:10:1:1:8:5\r\n", "AT+PRECV=65534\r\n"
           };
-          static unsigned paso = 0;
-          static uint32_t inicio = 0, pausa = 2000;
-          const uint32_t ahora = millis();
-          const uint32_t transcurrido = ahora - inicio;
+          static unsigned step = 0;
+          static uint32_t step_start_ms = 0, wait_ms = 2000;
+          const uint32_t now_ms = millis();
+          const uint32_t elapsed_ms = now_ms - step_start_ms;
           const unsigned total = sizeof(cmds)/sizeof(cmds[0]);
-          if (paso == total) {
-            if (uint32_t(ahora - id(vigilancia)) < 90000U) return;
-            ESP_LOGW("rak", "90 s sin trama válida. Reconfigurando radio");
-            paso = 0;
-            pausa = 0;
+          if (step == total) {
+            if (uint32_t(now_ms - id(watchdog_start_ms)) < 90000U) return;
+            ESP_LOGW("rak", "No valid frame for 90 s. Reconfiguring radio");
+            step = 0;
+            wait_ms = 0;
           }
-          if (id(respuesta_at) == 2) {
-            if (transcurrido < pausa) return;
-            inicio = ahora;
-            id(respuesta_at) = 0;
-            id(uart_rak).write_str(cmds[paso]);
+          if (id(at_response) == 2) {
+            if (elapsed_ms < wait_ms) return;
+            step_start_ms = now_ms;
+            id(at_response) = 0;
+            id(uart_rak).write_str(cmds[step]);
             return;
           }
-          if (id(respuesta_at) == 0 && transcurrido < 3000U) return;
-          inicio = ahora;
+          if (id(at_response) == 0 && elapsed_ms < 3000U) return;
+          step_start_ms = now_ms;
           // PRECV=0 succeeded. The radio is already in P2P mode, so skip NWM.
-          if (paso == 1 && id(respuesta_at) == 1) {
-            paso = 3;
-            pausa = 400;
-          } else if (paso == 1 && id(respuesta_at) == -2) {
-            ESP_LOGI("rak", "Modo incompatible con PRECV. Activando P2P");
-            paso = 2;
-            pausa = 200;
-          } else if (id(respuesta_at) == 1) {
+          if (step == 1 && id(at_response) == 1) {
+            step = 3;
+            wait_ms = 400;
+          } else if (step == 1 && id(at_response) == -2) {
+            ESP_LOGI("rak", "Current mode does not support PRECV. Switching to P2P");
+            step = 2;
+            wait_ms = 200;
+          } else if (id(at_response) == 1) {
             // Changing the network mode may restart the RAK3172.
-            pausa = paso == 2 ? 3000 : 200;
-            if (++paso == total) {
-              id(vigilancia) = ahora;
-              ESP_LOGI("rak", "Recepción continua confirmada");
+            wait_ms = step == 2 ? 3000 : 200;
+            if (++step == total) {
+              id(watchdog_start_ms) = now_ms;
+              ESP_LOGI("rak", "Continuous reception confirmed");
             }
           } else {
-            ESP_LOGW("rak", "Paso AT %u: %s. Nuevo intento en 10 s", paso+1,
-                     id(respuesta_at)==0 ? "sin respuesta" : "error");
-            paso = 0;
-            pausa = 10000;
+            ESP_LOGW("rak", "AT step %u: %s. Retrying in 10 s", step+1,
+                     id(at_response)==0 ? "no response" : "error");
+            step = 0;
+            wait_ms = 10000;
           }
-          id(respuesta_at) = 2;
+          id(at_response) = 2;
 
 uart:
   id: uart_rak
@@ -115,12 +115,12 @@ uart:
           std::string line(bytes.begin(), bytes.end());
           while (!line.empty() && (line.back()=='\r' || line.back()=='\n')) line.pop_back();
           if (line.empty()) return;
-          if (id(respuesta_at)==0) {
-            if (line=="OK") { id(respuesta_at)=1; return; }
-            if (line=="AT_MODE_NO_SUPPORT") { id(respuesta_at)=-2; return; }
+          if (id(at_response)==0) {
+            if (line=="OK") { id(at_response)=1; return; }
+            if (line=="AT_MODE_NO_SUPPORT") { id(at_response)=-2; return; }
             if (line.find("ERROR")!=std::string::npos && line.rfind("+EVT:",0)!=0) {
-              ESP_LOGW("rak", "Respuesta AT: %s", line.c_str());
-              id(respuesta_at)=(line=="AT_MODE_ERROR") ? -2 : -1;
+              ESP_LOGW("rak", "AT response: %s", line.c_str());
+              id(at_response)=(line=="AT_MODE_ERROR") ? -2 : -1;
               return;
             }
           }
@@ -167,15 +167,15 @@ uart:
           if(!valid || std::string("RSIOD").find(s)==std::string::npos) {
             id(last_crc_status).publish_state("format_error"); return;
           }
-          id(ultima_rx) = millis();
-          id(vigilancia) = id(ultima_rx);
-          id(hay_trama) = true;
-          id(edad_rx).publish_state(0);
+          id(last_valid_rx_ms) = millis();
+          id(watchdog_start_ms) = id(last_valid_rx_ms);
+          id(has_valid_frame) = true;
+          id(frame_age).publish_state(0);
           id(last_crc_status).publish_state("ok");
           id(lora_rssi).publish_state(rssi);
           id(lora_snr).publish_state(snr);
           id(fan_state).publish_state(std::string(1,s));
-          id(estado).publish_state(s=='R'?"Fan running":s=='S'?"Fan stopped":
+          id(ble_system_status).publish_state(s=='R'?"Fan running":s=='S'?"Fan stopped":
               s=='I'?"Inside error":s=='O'?"Outside error":"No data");
           // Mark missing readings as unknown so placeholder zeros do not appear as measurements.
           for(int i : {0,9}) {
@@ -197,15 +197,15 @@ uart:
 sensor:
   - platform: template
     name: "LoRa Last Valid Frame Age"
-    id: edad_rx
+    id: frame_age
     entity_category: diagnostic
     device_class: duration
     unit_of_measurement: "s"
     accuracy_decimals: 0
     update_interval: 5s
     lambda: |-
-      if (!id(hay_trama)) return NAN;
-      return uint32_t(millis() - id(ultima_rx)) / 1000U;
+      if (!id(has_valid_frame)) return NAN;
+      return uint32_t(millis() - id(last_valid_rx_ms)) / 1000U;
 
   - platform: template
     update_interval: never
@@ -293,7 +293,7 @@ text_sensor:
     name: "BLE system short status"
     update_interval: never
   - platform: template
-    id: estado
+    id: ble_system_status
     name: "BLE system status"
     update_interval: never
   # - platform: template
