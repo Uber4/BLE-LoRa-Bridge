@@ -5,7 +5,7 @@ Collect temperature, humidity and battery readings from two Xiaomi BLE thermomet
 The [native ESPHome receiver](Receiver/ESPHome/BLE-Lora-Bridge.yaml) connects directly to Home Assistant over Wi-Fi using the encrypted ESPHome API. It uses only built-in ESPHome components and inline C++ lambdas. No external component or MQTT broker is required.
 
 > [!WARNING]
-> The standalone MQTT receiver is deprecated and is no longer actively maintained. The [MQTT source code from release v0.1.1](https://github.com/Uber4/BLE-LoRa-MQTT-Bridges/tree/v0.1.1/Receiver/MQTT) remains available for existing installations. Use the native ESPHome receiver for new installations.
+> The standalone MQTT receiver is deprecated and is no longer actively maintained. The [MQTT source code from release v0.1.1](https://github.com/Uber4/BLE-LoRa-Bridge/tree/v0.1.1/Receiver/MQTT) remains available for existing installations. Use the native ESPHome receiver for new installations.
 
 ## System overview
 
