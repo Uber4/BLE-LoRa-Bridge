@@ -1,461 +1,484 @@
-/* * @Hardware: M5Atom S3 + Unit LoRaWAN CN470, EU868, US915, AS923 */
+// BLE-LoRa Bridge sender: M5Stack AtomS3 + Unit LoRaWAN EU868 (RAK3172).
+// Settings are in include/config.h.
 
 #include <M5Unified.h>
-#include "rak3172_p2p.hpp"
-#include "ATC_MiThermometer.h"
-#include <vector>
-#include <math.h>
+#include <ATC_MiThermometer.h>
+#include <driver/gpio.h>
+#include <esp_system.h>
 #include <esp_task_wdt.h>
+#include <esp_timer.h>
+#include <stdarg.h>
+#include <string>
+#include <vector>
 
-// LoRa settings
-#define LORA_FREQ 868E6
-#define LORA_CONFIG_PRLEN 8
-#define LORA_CONFIG_PWR 20 // 20dBm equals to 100mW
-#define LORA_RX_PIN 1
-#define LORA_TX_PIN 2
+#include "config.h"
+#include "frame.h"
+#include "humidity.h"
+#include "rak_radio.h"
+#include "screen.h"
 
-int cr = 1;
-int sf = 10;
-int bw = 250;
-int send_delay = 20000;
-
-// Sensor IDs
-#define SENSOR1_ID 1
-#define SENSOR2_ID 2
-
-// Sensor indexes
-#define OUT_SENSOR 0
-#define IN_SENSOR 1
-#define SENSOR_COUNT 2
-
-// Sensor state
-#define SENSOR_TIMEOUT_MS 60000UL
-
-// PWM for fan
-#define FAN_PIN 5
-#define FAN_PWM_CHANNEL 0
-#define FAN_PWM_FREQ 5000
-#define FAN_PWM_RESOLUTION 8
-#define FAN_MAX_SPEED 125
-
-// Hysteresis thresholds in %
-#define HUM_DIFF_ON 5.0f
-#define HUM_DIFF_OFF 4.0f
-
-static bool fanOn = false;
-static bool loraReady = false;
-
-// Globals
-RAK3172P2P lora;
-
-std::vector<std::string> knownBLE = {
-    "a4:c1:38:fd:0f:62", // OUT SENSOR (exterior)
-    "a4:c1:38:52:8c:33"  // IN SENSOR (interior)
+enum SensorIndex
+{
+  OUTDOOR = 0,
+  INDOOR = 1,
+  SENSOR_COUNT = 2
 };
 
-ATC_MiThermometer miTh(knownBLE);
-
-MiThData_S miThData[SENSOR_COUNT];
-SemaphoreHandle_t mutex[SENSOR_COUNT];
-
-bool everSeen[SENSOR_COUNT] = {false, false};
-uint32_t lastSeenMs[SENSOR_COUNT] = {0, 0};
-
-// CRC16-CCITT calculation, poly 0x1021.
-static uint16_t computeCRC16(const uint8_t *data, size_t len)
+struct SensorState
 {
-  uint16_t crc = 0xFFFF;
+  Reading reading;
+  bool seen = false;
+  uint32_t lastSeenMs = 0;
+  int16_t rssi = 0; // dBm
+};
 
-  while (len--)
+// Written by the BLE task and read by loop(). Protected by sensorsMutex.
+static SensorState sensors[SENSOR_COUNT];
+static SemaphoreHandle_t sensorsMutex;
+
+static constexpr FanLimits fanLimits = {
+    config::HUM_DIFF_ON, config::HUM_DIFF_OFF, config::IN_HUMIDITY_MIN};
+static bool fanOn = false;
+
+// ---------------------------------------------------------------------------
+// Radio
+// ---------------------------------------------------------------------------
+static void radioWrite(const char *command)
+{
+  Serial2.print(command);
+  Serial2.print("\r\n");
+}
+
+static void radioLog(const char *message)
+{
+  Serial.printf("[LORA] %s\n", message);
+}
+
+static RakRadio radio(
+    RadioSettings{config::LORA_FREQ_HZ, config::LORA_SF, config::LORA_BW_KHZ,
+                  config::LORA_CODING_RATE, config::LORA_PREAMBLE,
+                  config::LORA_POWER_DBM, config::LORA_MAX_TX_FAILURES},
+    radioWrite, radioLog);
+
+// M5.begin() looks for other M5Stack boards, and that search uses the radio
+// pins. The signals leave the RAK3172 deaf until its power is cut, so both
+// pins are held in their idle state until the serial port takes over.
+static void holdRadioPins()
+{
+  digitalWrite(config::LORA_TX_PIN, HIGH);
+  pinMode(config::LORA_TX_PIN, OUTPUT);
+  digitalWrite(config::LORA_TX_PIN, HIGH);
+  pinMode(config::LORA_RX_PIN, INPUT_PULLUP);
+  gpio_hold_en((gpio_num_t)config::LORA_TX_PIN);
+  gpio_hold_en((gpio_num_t)config::LORA_RX_PIN);
+}
+
+static void startRadioSerial()
+{
+  Serial2.begin(config::LORA_BAUD, SERIAL_8N1, config::LORA_RX_PIN, config::LORA_TX_PIN);
+  gpio_hold_dis((gpio_num_t)config::LORA_RX_PIN);
+  gpio_hold_dis((gpio_num_t)config::LORA_TX_PIN);
+}
+
+static void updateRadio()
+{
+  static char line[160];
+  static size_t length = 0;
+
+  while (Serial2.available() > 0)
   {
-    crc ^= (uint16_t)(*data++) << 8;
-
-    for (uint8_t i = 0; i < 8; i++)
+    const char c = (char)Serial2.read();
+    if (c == '\r' || c == '\n')
     {
-      crc = (crc & 0x8000)
-                ? (uint16_t)((crc << 1) ^ 0x1021)
-                : (uint16_t)(crc << 1);
+      line[length] = '\0';
+      radio.onLine(line);
+      length = 0;
+    }
+    else if (length < sizeof(line) - 1)
+    {
+      line[length++] = c;
     }
   }
-
-  return crc;
+  radio.tick(millis());
 }
 
-// Copy all sensor-related fields under the same mutex.
-// This avoids reading miThData, everSeen, and lastSeenMs inconsistently.
-static bool copySensorState(
-    int index,
-    MiThData_S *data,
-    bool *seen,
-    uint32_t *lastMs)
+// ---------------------------------------------------------------------------
+// BLE
+// ---------------------------------------------------------------------------
+// The library compares addresses as lowercase text.
+static std::string lowercase(const char *text)
 {
-  if (index < 0 || index >= SENSOR_COUNT)
-    return false;
-  if (data == NULL || seen == NULL || lastMs == NULL)
-    return false;
-  if (mutex[index] == NULL)
-    return false;
+  std::string result(text);
+  for (char &c : result)
+    c = (char)tolower((unsigned char)c);
+  return result;
+}
 
-  if (xSemaphoreTake(mutex[index], pdMS_TO_TICKS(10)) != pdTRUE)
+static ATC_MiThermometer thermometers(std::vector<std::string>{
+    lowercase(config::OUT_SENSOR_MAC), lowercase(config::IN_SENSOR_MAC)});
+
+// The library sets "valid" for any packet from a known address, even when it
+// cannot decode it. The voltage is cleared before each scan, so it stays at 0
+// unless a supported packet was decoded.
+static bool isDecoded(const MiThData_S &data)
+{
+  return data.valid && data.batt_voltage > 0 && data.batt_level <= 100 &&
+         data.humidity <= 10000 && data.temperature >= -4000 &&
+         data.temperature <= 8500;
+}
+
+static void bleTask(void *)
+{
+  static const char *const names[SENSOR_COUNT] = {"OUT", "IN"};
+  esp_task_wdt_add(NULL);
+
+  for (;;)
   {
+    esp_task_wdt_reset();
+    thermometers.resetData();
+    for (auto &data : thermometers.data)
+      data.batt_voltage = 0;
+
+    thermometers.getData(config::BLE_SCAN_SECONDS);
+
+    for (int i = 0; i < SENSOR_COUNT; i++)
+    {
+      const MiThData_S &data = thermometers.data[i];
+      if (!data.valid)
+        continue;
+      if (!isDecoded(data))
+      {
+        Serial.printf("[BLE] %s: unsupported or invalid packet ignored\n", names[i]);
+        continue;
+      }
+
+      xSemaphoreTake(sensorsMutex, portMAX_DELAY);
+      sensors[i].reading.temperature = data.temperature;
+      sensors[i].reading.humidity = data.humidity;
+      sensors[i].reading.battery = data.batt_level;
+      sensors[i].seen = true;
+      sensors[i].lastSeenMs = millis();
+      sensors[i].rssi = data.rssi;
+      xSemaphoreGive(sensorsMutex);
+
+      Serial.printf("[BLE] %s: T=%.1fC H=%.1f%% B=%d%%\n", names[i],
+                    data.temperature * 0.01f, data.humidity * 0.01f, data.batt_level);
+    }
+
+    thermometers.clearScanResults();
+    vTaskDelay(pdMS_TO_TICKS(config::BLE_SCAN_PAUSE_MS));
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Fan
+// ---------------------------------------------------------------------------
+// Read from the PWM output, so it stays right if the power becomes variable.
+static unsigned fanPowerPercent()
+{
+  const uint32_t maxDuty = (1UL << config::FAN_PWM_RESOLUTION_BITS) - 1;
+  return (ledcRead(config::FAN_PWM_CHANNEL) * 100 + maxDuty / 2) / maxDuty;
+}
+
+static void setFan(bool on, const char *reason)
+{
+  if (on == fanOn)
+    return;
+  fanOn = on;
+  ledcWrite(config::FAN_PWM_CHANNEL, on ? config::FAN_DUTY : 0);
+  Serial.printf("[FAN] %s: %s\n", on ? "ON" : "OFF", reason);
+}
+
+// ---------------------------------------------------------------------------
+// Display: three pages of 8 rows of 10 characters
+// ---------------------------------------------------------------------------
+enum Page
+{
+  SENSORS_PAGE = 0,
+  STATUS_PAGE = 1,
+  DIAGNOSTICS_PAGE = 2
+};
+
+static ScreenControl screen(config::DISPLAY_OFF_MS);
+static uint8_t errorPages = 0; // one bit per page, set in loop()
+
+// Returns true if a page has to be drawn now.
+static bool updateScreen()
+{
+  M5.update();
+  static uint8_t loggedErrors = 0;
+  if (errorPages != loggedErrors)
+  {
+    Serial.printf("[DISPLAY] errors: sensors=%d radio=%d\n",
+                  (errorPages >> SENSORS_PAGE) & 1, (errorPages >> STATUS_PAGE) & 1);
+    loggedErrors = errorPages;
+  }
+  const bool wasOn = screen.isOn();
+  if (!screen.update(M5.BtnA.wasPressed(), errorPages, millis()))
     return false;
+  if (screen.isOn() != wasOn)
+    Serial.printf("[DISPLAY] %s\n", wasOn ? "off" : "on");
+  if (!screen.isOn())
+    M5.Display.sleep(); // backlight and panel off
+  else if (!wasOn)
+    M5.Display.wakeup();
+  return screen.isOn();
+}
+
+static void drawRow(int row, uint16_t color, const char *format, ...)
+{
+  char text[24];
+  va_list args;
+  va_start(args, format);
+  vsnprintf(text, sizeof(text), format, args);
+  va_end(args);
+
+  // Padding with an opaque background overwrites the old text without flicker.
+  M5.Display.setTextColor(color, TFT_BLACK);
+  M5.Display.setCursor(0, row * 16);
+  M5.Display.printf("%-10.10s", text);
+}
+
+static void drawSensor(int row, const char *label, const SensorState &s, bool ok)
+{
+  if (!s.seen)
+  {
+    drawRow(row, TFT_RED, "%-3s    --%%", label);
+    drawRow(row + 1, TFT_RED, "  --.-C");
+    drawRow(row + 2, TFT_RED, "  --.-%%");
+    drawRow(row + 3, TFT_RED, "   --dBm");
+    return;
+  }
+  const bool lowBattery = s.reading.battery < config::LOW_BATTERY_PERCENT;
+  drawRow(row, ok && !lowBattery ? TFT_WHITE : TFT_RED, "%-3s   %3d%%", label, s.reading.battery);
+  drawRow(row + 1, ok ? TFT_YELLOW : TFT_RED, " %5.1fC", s.reading.temperature * 0.01f);
+  drawRow(row + 2, ok ? TFT_CYAN : TFT_RED, " %5.1f%%", s.reading.humidity * 0.01f);
+  drawRow(row + 3, ok ? TFT_GREEN : TFT_RED, " %4ddBm", s.rssi);
+}
+
+static void drawSensorsPage(const SensorState &outdoor, bool outOk,
+                            const SensorState &indoor, bool inOk)
+{
+  drawSensor(0, "OUT", outdoor, outOk);
+  drawSensor(4, "IN", indoor, inOk);
+}
+
+static void drawStatusPage(bool sensorsOk, float inHumidity, float outHumidity,
+                           float outConverted, char status, uint32_t now)
+{
+  drawRow(0, radio.online() ? TFT_GREEN : TFT_RED, "LORA %s  %c",
+          radio.online() ? "OK" : "--", status);
+  drawRow(1, TFT_WHITE, "TX: %6lu", (unsigned long)(radio.sentCount() % 1000000));
+  drawRow(2, radio.failedCount() ? TFT_YELLOW : TFT_WHITE, "ERR:%6lu",
+          (unsigned long)(radio.failedCount() % 1000000));
+
+  if (radio.sentCount() == 0)
+  {
+    drawRow(3, now < config::RECEIVER_WATCHDOG_MS ? TFT_WHITE : TFT_RED, "AGO:    --");
+  }
+  else
+  {
+    const uint32_t ageMs = now - radio.lastSentMs();
+    const uint32_t ageS = ageMs / 1000;
+    const bool inMinutes = ageS > 999;
+    drawRow(3, ageMs < config::RECEIVER_WATCHDOG_MS ? TFT_WHITE : TFT_RED, "AGO:%5lu%c",
+            (unsigned long)(inMinutes ? ageS / 60 : ageS), inMinutes ? 'm' : 's');
   }
 
-  *data = miThData[index];
-  *seen = everSeen[index];
-  *lastMs = lastSeenMs[index];
-
-  xSemaphoreGive(mutex[index]);
-  return true;
+  drawRow(4, fanOn ? TFT_GREEN : TFT_WHITE, "FAN    %3s", fanOn ? "ON" : "OFF");
+  if (!sensorsOk)
+  {
+    drawRow(5, TFT_RED, "IN:  --.-%%");
+    drawRow(6, TFT_RED, "OUT --> --");
+    drawRow(7, TFT_RED, "DIF:  --.-");
+    return;
+  }
+  // IN and DIF are green when they let the fan run. It needs both.
+  drawRow(5, indoorAllowsFan(fanOn, inHumidity, fanLimits) ? TFT_GREEN : TFT_WHITE,
+          "IN:  %4.1f%%", inHumidity);
+  // Received value > value at the indoor temperature.
+  drawRow(6, TFT_CYAN, outConverted < 99.5f ? "OUT%3.0f>%2.0f%%" : "OUT%3.0f>%3.0f",
+          outHumidity, outConverted);
+  const float diff = inHumidity - outConverted;
+  drawRow(7, diffAllowsFan(fanOn, diff, fanLimits) ? TFT_GREEN : TFT_WHITE,
+          "DIF: %+5.1f", diff);
 }
 
-static bool sensorFreshFromSnapshot(bool seen, uint32_t lastMs, uint32_t now)
+static void drawResetReason()
 {
-  return seen && ((now - lastMs) < SENSOR_TIMEOUT_MS);
+  const char *name = "OTHER"; // includes the reset after flashing over USB
+  bool fault = false;
+  switch (esp_reset_reason())
+  {
+  case ESP_RST_POWERON:
+    name = "POWER";
+    break;
+  case ESP_RST_SW:
+    name = "SOFT";
+    break;
+  case ESP_RST_PANIC:
+    name = "PANIC";
+    fault = true;
+    break;
+  case ESP_RST_INT_WDT:
+  case ESP_RST_TASK_WDT:
+  case ESP_RST_WDT:
+    name = "WDT";
+    fault = true;
+    break;
+  case ESP_RST_BROWNOUT:
+    name = "BROWN";
+    fault = true;
+    break;
+  default:
+    break;
+  }
+  drawRow(2, fault ? TFT_RED : TFT_WHITE, "RST: %5s", name);
 }
 
-static char getStatusByteFromSnapshots(
-    bool inSeen,
-    bool outSeen,
-    bool inOk,
-    bool outOk)
+static void drawAge(int row, const char *label, const SensorState &s, bool ok, uint32_t now)
 {
-  if (!inSeen || !outSeen)
-    return 'D';
-  if (!inOk && !outOk)
-    return 'D';
-  if (!inOk)
-    return 'I';
-  if (!outOk)
-    return 'O';
-  return fanOn ? 'R' : 'S';
+  if (!s.seen)
+    drawRow(row, TFT_RED, "%-3s    --s", label);
+  else
+    drawRow(row, ok ? TFT_WHITE : TFT_RED, "%-3s%6lus", label,
+            (unsigned long)((now - s.lastSeenMs) / 1000 % 1000000));
 }
 
-// Task prototype
-void miThReadingTask(void *pvParameters);
+static void drawDiagnosticsPage(const SensorState &outdoor, bool outOk,
+                                const SensorState &indoor, bool inOk, uint32_t now)
+{
+  // esp_timer does not overflow after 49 days, unlike millis().
+  char uptime[16];
+  formatUptime(uptime, (uint32_t)(esp_timer_get_time() / 1000000));
+  drawRow(0, TFT_WHITE, "FW %7s", config::FIRMWARE_VERSION);
+  drawRow(1, TFT_WHITE, "UP %s", uptime);
+  drawResetReason();
+  drawAge(3, "OUT", outdoor, outOk, now);
+  drawAge(4, "IN", indoor, inOk, now);
+  // Fan start and stop levels, to compare with DIF, and its power now.
+  drawRow(5, TFT_CYAN, "HYST %+g/%+g", config::HUM_DIFF_ON, config::HUM_DIFF_OFF);
+  drawRow(6, fanOn ? TFT_GREEN : TFT_WHITE, "PWM   %3u%%", fanPowerPercent());
+  // Lowest free memory since startup. It should settle, not keep falling.
+  drawRow(7, TFT_WHITE, "MEM %5luk", (unsigned long)(ESP.getMinFreeHeap() / 1024));
+}
+
+// ---------------------------------------------------------------------------
+// Main
+// ---------------------------------------------------------------------------
+// No confirmed transmission for longer than the receiver tolerates.
+static bool radioFailed(uint32_t now)
+{
+  return now - radio.lastSentMs() >= config::RECEIVER_WATCHDOG_MS;
+}
+
+static bool isFresh(const SensorState &s, uint32_t now)
+{
+  return s.seen && now - s.lastSeenMs < config::SENSOR_TIMEOUT_MS;
+}
 
 void setup()
 {
-  delay(5000);
+  // Hold the fan off before anything else.
+  ledcSetup(config::FAN_PWM_CHANNEL, config::FAN_PWM_FREQ_HZ, config::FAN_PWM_RESOLUTION_BITS);
+  ledcWrite(config::FAN_PWM_CHANNEL, 0);
+  ledcAttachPin(config::FAN_PIN, config::FAN_PWM_CHANNEL);
 
-  esp_task_wdt_init(30, true);
+  holdRadioPins();
 
-  ledcSetup(FAN_PWM_CHANNEL, FAN_PWM_FREQ, FAN_PWM_RESOLUTION);
-  ledcAttachPin(FAN_PIN, FAN_PWM_CHANNEL);
-
+  esp_task_wdt_init(config::WATCHDOG_SECONDS, true);
   esp_task_wdt_add(NULL);
 
   auto cfg = M5.config();
   cfg.serial_baudrate = 115200;
   M5.begin(cfg);
+  M5.Display.setBrightness(config::DISPLAY_BRIGHTNESS);
+  M5.Display.setRotation(2);
+  M5.Display.fillScreen(TFT_BLACK);
+  M5.Display.setTextSize(2);
 
-  Serial.println("[DEBUG] Setup started");
+  // The radio is configured from loop(), so a missing module blocks nothing.
+  startRadioSerial();
 
-  for (int i = 0; i < SENSOR_COUNT; i++)
+  sensorsMutex = xSemaphoreCreateMutex();
+  thermometers.begin();
+  if (sensorsMutex == NULL ||
+      xTaskCreate(bleTask, "bleTask", 10000, NULL, 1, NULL) != pdPASS)
   {
-    mutex[i] = xSemaphoreCreateMutex();
-
-    if (mutex[i] == NULL)
-    {
-      Serial.printf("[ERROR] Failed to create mutex for sensor %d\n", i + 1);
-      delay(2000);
-      ESP.restart();
-    }
-
-    // Keep original behavior: send zeros until BLE data arrives.
-    miThData[i].temperature = 0;
-    miThData[i].humidity = 0;
-    miThData[i].batt_level = 0;
-    miThData[i].valid = true;
-
-    everSeen[i] = false;
-    lastSeenMs[i] = 0;
-  }
-
-  // LoRa init: keep repository behavior, retrying until the module answers.
-  Serial.print("[DEBUG] Init LoRa...");
-  while (!lora.init(&Serial2, LORA_RX_PIN, LORA_TX_PIN, RAK3172_BPS_115200))
-  {
-    Serial.print('.');
-    delay(500);
-    esp_task_wdt_reset();
-  }
-
-  loraReady = true;
-
-  lora.setMode(P2P_RX_MODE, 0);
-  lora.config(LORA_FREQ, sf, bw, cr, LORA_CONFIG_PRLEN, LORA_CONFIG_PWR);
-  lora.setMode(P2P_TX_RX_MODE);
-  Serial.println(" done");
-
-  // Init BLE and start task.
-  miTh.begin();
-  Serial.println("[DEBUG] BLE init done");
-
-  BaseType_t taskCreated = xTaskCreate(
-      miThReadingTask,
-      "miThTask",
-      10000,
-      NULL,
-      1,
-      NULL);
-
-  if (taskCreated != pdPASS)
-  {
-    Serial.println("[ERROR] BLE task creation failed");
+    Serial.println("[ERROR] Not enough memory to start BLE, restarting");
     delay(2000);
     ESP.restart();
   }
-
-  Serial.println("[DEBUG] BLE task created");
-
-  // LCD init
-  M5.Display.setRotation(2);
-  M5.Display.fillScreen(TFT_BLACK);
-  M5.Display.setTextColor(TFT_WHITE);
-  M5.Display.setTextSize(2);
-
-  Serial.println("[DEBUG] LCD initialized (M5Unified)");
-  Serial.println("[DEBUG] Setup complete");
 }
 
 void loop()
 {
-  M5.update();
-
-  if (loraReady)
-  {
-    lora.update();
-  }
+  static uint32_t lastControlMs = 0;
+  static uint32_t lastTxMs = 0;
+  static bool firstTx = true;
 
   esp_task_wdt_reset();
+  updateRadio();
+  const bool drawNow = updateScreen();
+  delay(5); // also the time the panel needs after waking up
 
-  uint32_t now = millis();
-
-  MiThData_S d0;
-  MiThData_S d1;
-
-  bool outSeen = false;
-  bool inSeen = false;
-  uint32_t outLastSeenMs = 0;
-  uint32_t inLastSeenMs = 0;
-
-  bool outCopied = copySensorState(OUT_SENSOR, &d0, &outSeen, &outLastSeenMs);
-  bool inCopied = copySensorState(IN_SENSOR, &d1, &inSeen, &inLastSeenMs);
-
-  // Fallback keeps payload/display behavior safe if locking unexpectedly fails.
-  if (!outCopied)
-  {
-    d0.temperature = 0;
-    d0.humidity = 0;
-    d0.batt_level = 0;
-    d0.valid = true;
-    outSeen = false;
-    outLastSeenMs = 0;
-    Serial.println("[ERROR] Failed to copy OUT sensor state");
-  }
-
-  if (!inCopied)
-  {
-    d1.temperature = 0;
-    d1.humidity = 0;
-    d1.batt_level = 0;
-    d1.valid = true;
-    inSeen = false;
-    inLastSeenMs = 0;
-    Serial.println("[ERROR] Failed to copy IN sensor state");
-  }
-
-  bool outOk = sensorFreshFromSnapshot(outSeen, outLastSeenMs, now);
-  bool inOk = sensorFreshFromSnapshot(inSeen, inLastSeenMs, now);
-
-  // Fan control only when both sensors are fresh.
-  if (inOk && outOk)
-  {
-    float HumOut = d0.humidity * 0.01f;
-    float HumIn = d1.humidity * 0.01f;
-    float diff = HumIn - HumOut;
-
-    if (!fanOn && diff >= HUM_DIFF_ON)
-    {
-      ledcWrite(FAN_PWM_CHANNEL, FAN_MAX_SPEED);
-      fanOn = true;
-      Serial.println("[DEBUG] Fan ON");
-    }
-    else if (fanOn && diff <= HUM_DIFF_OFF)
-    {
-      ledcWrite(FAN_PWM_CHANNEL, 0);
-      fanOn = false;
-      Serial.println("[DEBUG] Fan OFF");
-    }
-  }
-  else
-  {
-    // Safe mode: do not run fan from stale/missing data.
-    if (fanOn)
-    {
-      ledcWrite(FAN_PWM_CHANNEL, 0);
-      fanOn = false;
-      Serial.println("[DEBUG] Fan OFF - stale sensor data");
-    }
-  }
-
-  // Important: calculate status after fan control,
-  // so R/S reflects the updated fan state.
-  char status = getStatusByteFromSnapshots(inSeen, outSeen, inOk, outOk);
-
-  // LCD
-  M5.Display.fillScreen(TFT_BLACK);
-  M5.Display.setCursor(0, 0);
-  M5.Display.setTextSize(2);
-
-  M5.Display.setTextColor(TFT_WHITE);
-  M5.Display.printf("ST:%c F:%d\n", status, fanOn ? 1 : 0);
-
-  M5.Display.setTextColor(outOk ? TFT_YELLOW : TFT_RED);
-  M5.Display.printf("O:%4.1fC\n", d0.temperature * 0.01f);
-
-  M5.Display.setTextColor(outOk ? TFT_CYAN : TFT_RED);
-  M5.Display.printf("H:%4.1f%%\n", d0.humidity * 0.01f);
-
-  M5.Display.setTextColor(d0.batt_level < 15 ? TFT_RED : TFT_WHITE);
-  M5.Display.printf("B: %d%%\n", d0.batt_level);
-
-  M5.Display.setTextColor(inOk ? TFT_YELLOW : TFT_RED);
-  M5.Display.printf("I:%4.1fC\n", d1.temperature * 0.01f);
-
-  M5.Display.setTextColor(inOk ? TFT_CYAN : TFT_RED);
-  M5.Display.printf("H:%4.1f%%\n", d1.humidity * 0.01f);
-
-  M5.Display.setTextColor(d1.batt_level < 15 ? TFT_RED : TFT_WHITE);
-  M5.Display.printf("B: %d%%\n", d1.batt_level);
-
-  // Payload:
-  // S1 TTT HHH BB S2 TTT HHH BB F CRC
-  //
-  // F contains:
-  // R = both sensors OK and fan running
-  // S = both sensors OK and fan stopped
-  // I = IN sensor failed
-  // O = OUT sensor failed
-  // D = default / missing readings / both failed
-  char buf[25];
-
-  int t1 = (int)round(d0.temperature * 0.1f);
-  int h1 = (int)round(d0.humidity * 0.1f);
-  int b1 = d0.batt_level == 100 ? 99 : d0.batt_level;
-
-  int t2 = (int)round(d1.temperature * 0.1f);
-  int h2 = (int)round(d1.humidity * 0.1f);
-  int b2 = d1.batt_level == 100 ? 99 : d1.batt_level;
-
-  char fanState = status;
-
-  int len = snprintf(
-      buf,
-      sizeof(buf) - 4,
-      "%1d%03d%03d%02d%1d%03d%03d%02d%c",
-      SENSOR1_ID,
-      t1,
-      h1,
-      b1,
-      SENSOR2_ID,
-      t2,
-      h2,
-      b2,
-      fanState);
-
-  // Need room for current payload + 4 CRC chars + '\0'.
-  if (len < 0 || (size_t)len + 4 >= sizeof(buf))
-  {
-    Serial.println("[ERROR] Payload formatting failed or too long");
-    vTaskDelay(send_delay / portTICK_PERIOD_MS);
+  if (!drawNow && millis() - lastControlMs < config::CONTROL_INTERVAL_MS)
     return;
+  lastControlMs = millis();
+
+  xSemaphoreTake(sensorsMutex, portMAX_DELAY);
+  const SensorState outdoor = sensors[OUTDOOR];
+  const SensorState indoor = sensors[INDOOR];
+  xSemaphoreGive(sensorsMutex);
+
+  // Read the clock after the copy, so that no reading is newer than "now".
+  const uint32_t now = millis();
+  const bool outOk = isFresh(outdoor, now);
+  const bool inOk = isFresh(indoor, now);
+
+  const float inHumidity = indoor.reading.humidity * 0.01f;
+  const float outHumidity = outdoor.reading.humidity * 0.01f;
+  const float outConverted = outdoorHumidityIndoors(
+      outdoor.reading.temperature * 0.01f, outHumidity, indoor.reading.temperature * 0.01f);
+  if (outOk && inOk)
+    setFan(fanShouldRun(fanOn, inHumidity, outConverted, fanLimits), "humidity");
+  else
+    setFan(false, "missing sensor data");
+
+  const char status = statusCode(outOk, inOk, fanOn);
+
+  // Sensors get the same time after startup as when they stop being heard.
+  errorPages = 0;
+  if (now >= config::SENSOR_TIMEOUT_MS && !(outOk && inOk))
+    errorPages |= 1 << SENSORS_PAGE;
+  if (radioFailed(now))
+    errorPages |= 1 << STATUS_PAGE;
+
+  if (screen.isOn())
+  {
+    if (screen.page() == SENSORS_PAGE)
+      drawSensorsPage(outdoor, outOk, indoor, inOk);
+    else if (screen.page() == STATUS_PAGE)
+      drawStatusPage(outOk && inOk, inHumidity, outHumidity, outConverted, status, now);
+    else
+      drawDiagnosticsPage(outdoor, outOk, indoor, inOk, now);
   }
 
-  uint16_t crc = computeCRC16((const uint8_t *)buf, (size_t)len);
+  // If the radio is not ready, the frame waits and is built with fresh data.
+  const uint32_t txWait = firstTx ? config::FIRST_TX_DELAY_MS : config::TX_INTERVAL_MS;
+  if (now - lastTxMs < txWait || !radio.ready())
+    return;
 
-  Serial.printf("[DEBUG] CRC16: 0x%04X\n", crc);
-
-  char crcStr[5];
-  snprintf(crcStr, sizeof(crcStr), "%04X", crc);
-
-  memcpy(buf + len, crcStr, 4);
-  buf[len + 4] = '\0';
-  len += 4;
-
-  Serial.print("[DEBUG] Sending payload: ");
-  Serial.write((const uint8_t *)buf, len);
-  Serial.println();
-
-  if (!loraReady)
+  char frame[FRAME_LEN + 1];
+  if (!buildFrame(frame, outdoor.reading, indoor.reading, status))
   {
-    Serial.println("[ERROR] LoRa not ready; packet not sent");
-  }
-  else if (lora.print(String(buf, len).c_str()))
-  {
-    Serial.println("[DEBUG] Packet sent");
+    Serial.println("[ERROR] Frame has an unexpected length, not sent");
   }
   else
   {
-    Serial.println("[ERROR] Send failed");
+    Serial.printf("[LORA] sending %s\n", frame);
+    radio.send(frame, now);
   }
-
-  vTaskDelay(send_delay / portTICK_PERIOD_MS);
-}
-
-void miThReadingTask(void *pvParameters)
-{
-  esp_task_wdt_add(NULL);
-
-  while (1)
-  {
-    esp_task_wdt_reset();
-
-    miTh.resetData();
-    miTh.getData(5);
-
-    uint32_t now = millis();
-
-    for (int i = 0; i < SENSOR_COUNT; i++)
-    {
-      // Only overwrite cached RAM data when the new BLE reading is valid.
-      // If the sensor disappears, keep the last known value in RAM.
-      if (!miTh.data[i].valid)
-      {
-        continue;
-      }
-
-      if (mutex[i] == NULL)
-      {
-        Serial.printf("[ERROR] Sensor %d mutex is NULL\n", i + 1);
-        continue;
-      }
-
-      if (xSemaphoreTake(mutex[i], pdMS_TO_TICKS(10)) == pdTRUE)
-      {
-        miThData[i] = miTh.data[i];
-        miThData[i].valid = true;
-        everSeen[i] = true;
-        lastSeenMs[i] = now;
-
-        Serial.printf(
-            "[DEBUG] Sensor %d: T=%.1fC H=%.1f%% B=%d%%\n",
-            i + 1,
-            miThData[i].temperature * 0.01f,
-            miThData[i].humidity * 0.01f,
-            miThData[i].batt_level);
-
-        xSemaphoreGive(mutex[i]);
-      }
-      else
-      {
-        Serial.printf("[ERROR] Failed to lock sensor %d mutex\n", i + 1);
-      }
-    }
-
-    miTh.clearScanResults();
-
-    vTaskDelay(1000 / portTICK_PERIOD_MS);
-  }
+  lastTxMs = now;
+  firstTx = false;
 }
